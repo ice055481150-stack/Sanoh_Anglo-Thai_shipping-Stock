@@ -1,14 +1,45 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import * as XLSX from 'xlsx';
 import { supabase } from './supabaseClient';
 import {
   Plus, Package, TrendingUp, Layers, AlertTriangle,
-  CheckCircle2, Download, Search, Trash2, X, DollarSign,
+  CheckCircle2, Download, Upload, Search, Trash2, X, DollarSign,
   Pencil, ShieldCheck, UserCheck, LogOut, KeyRound, Lock,
   UserPlus, SlidersHorizontal, ClipboardCheck, Bell, Check, Ban, CalendarDays,
-  StopCircle, Calendar, Volume2, VolumeX, Eye, EyeOff, Power
+  StopCircle, Calendar, Volume2, VolumeX, Eye, EyeOff, Power,
+  Warehouse, ArrowLeft, Wine, Tag, Sticker
 } from 'lucide-react';
 
-// สร้างรหัสอนุมัติแบบ 1 ครั้ง/1 รายการ (APV-...) หรือรหัสใช้ได้หลายรายการ/ตามวันที่เลือก (DAY-...)
+const WAREHOUSES = [
+  {
+    id: 'SIMPORT',
+    code: 'BAY-01',
+    name: 'SIMPORT',
+    subtitle: 'คลังสินค้าบริษัท SIMPORT',
+    desc: 'มีข้อมูล Neck Tag พร้อมใช้งานและตรวจสอบสต็อก'
+  },
+  {
+    id: 'WINE PRO',
+    code: 'BAY-02',
+    name: 'WINE PRO',
+    subtitle: 'คลังสินค้าบริษัท WINE PRO',
+    desc: 'พื้นที่จัดเก็บใหม่ ยังไม่มีข้อมูลเริ่มต้นในระบบ'
+  },
+  {
+    id: 'BARCADI',
+    code: 'BAY-03',
+    name: 'BARCADI',
+    subtitle: 'คลังสินค้าบริษัท BARCADI',
+    desc: 'พื้นที่จัดเก็บใหม่ ยังไม่มีข้อมูลเริ่มต้นในระบบ'
+  }
+];
+
+const STOCK_CATEGORIES = [
+  { id: 'liquor', label: '1. สินค้า สุรา' },
+  { id: 'neck_tags', label: '2. neck tags' },
+  { id: 'stickers', label: '3. สติ๊กเกอร์' }
+];
+
 const generateApprovalCode = (scope = 'single_item') => {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let randomPart = '';
@@ -20,7 +51,6 @@ const generateApprovalCode = (scope = 'single_item') => {
   return `${prefix}-${randomPart}-${suffix}`;
 };
 
-// คืนค่าวันที่ปัจจุบันในรูปแบบ YYYY-MM-DD ตามเวลาเครื่อง (Local Time)
 const getTodayDateInputValue = () => {
   const now = new Date();
   const yyyy = now.getFullYear();
@@ -29,7 +59,11 @@ const getTodayDateInputValue = () => {
   return `${yyyy}-${mm}-${dd}`;
 };
 
-// แปลงวันที่ YYYY-MM-DD + เวลา HH:MM เป็น ISO string
+const formatNowThaiStamp = () => {
+  const now = new Date();
+  return `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()} ${String(now.getHours()).padStart(2, '0')}.${String(now.getMinutes()).padStart(2, '0')}.${String(now.getSeconds()).padStart(2, '0')}`;
+};
+
 const buildExpiryIsoFromDate = (dateStr, timeStr = '23:59') => {
   const fallbackDate = getTodayDateInputValue();
   const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(dateStr || '') ? dateStr : fallbackDate;
@@ -47,7 +81,6 @@ const buildExpiryIsoFromDate = (dateStr, timeStr = '23:59') => {
   return dt.toISOString();
 };
 
-// ตรวจสอบว่ารหัสยังใช้งานได้อยู่หรือไม่ (ไม่ถูกหยุด/ไม่ถูกใช้ และยังไม่หมดเวลา)
 const isCodeActive = (row) => {
   if (!row || row.status !== 'approved' || row.used || !row.one_time_code) return false;
   if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) return false;
@@ -67,9 +100,36 @@ const formatThaiDateTime = (isoStr) => {
   });
 };
 
+const pickField = (row, keys, fallback = '') => {
+  const lowerMap = {};
+  Object.keys(row || {}).forEach((k) => {
+    lowerMap[String(k).trim().toLowerCase()] = row[k];
+  });
+  for (const key of keys) {
+    const val = lowerMap[String(key).trim().toLowerCase()];
+    if (val !== undefined && val !== null && String(val).trim() !== '') {
+      return String(val).trim();
+    }
+  }
+  return fallback;
+};
+
 export default function App() {
-  // --- Auth & Role State (เปิดเว็บมาใหม่ทุกครั้งจะเริ่มต้นที่ null เพื่อปิดระบบไว้ก่อน) ---
+  // --- Auth & Role State ---
   const [currentUser, setCurrentUser] = useState(null);
+
+  // Warehouse & Category Selection State
+  const [selectedWarehouse, setSelectedWarehouse] = useState(null); // 'SIMPORT' | 'WINE PRO' | 'BARCADI' | null
+  const [hoveredWarehouseId, setHoveredWarehouseId] = useState(null);
+  const [enteringWarehouse, setEnteringWarehouse] = useState(null); // { id, name } ขณะกล้องกำลังพุ่งเข้าโกดัง
+  const [productCategory, setProductCategory] = useState('neck_tags'); // 'liquor' | 'neck_tags' | 'stickers'
+
+  // เก็บข้อมูลแยกตามโกดังและหมวดหมู่ (SIMPORT neck_tags ดึงจาก Supabase ส่วนโกดังอื่นเริ่มต้นว่าง)
+  const [warehouseStockMap, setWarehouseStockMap] = useState({
+    SIMPORT: { liquor: [], neck_tags: [], stickers: [] },
+    'WINE PRO': { liquor: [], neck_tags: [], stickers: [] },
+    BARCADI: { liquor: [], neck_tags: [], stickers: [] }
+  });
 
   // Login Form State
   const [loginUsername, setLoginUsername] = useState('');
@@ -77,15 +137,12 @@ export default function App() {
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
 
-  // Timer Lifecycle State:
-  // - scanInProgress: true ตั้งแต่เริ่มกดลากเครื่องสแกนจนหน้าจอหุบลงเสร็จ
-  // - postScanReady: true เมื่อหน้าจอหุบลงและปลดล็อกพร้อมกรอกล็อกอินแล้ว (เริ่มนับ 20 วิ)
-  // - loginPaused: true เมื่อกดหรือเริ่มกรอกข้อมูลในช่องล็อกอิน (หยุดนับรอบ 20 วิ ชั่วคราว)
+  // Timer Lifecycle State
   const [scanInProgress, setScanInProgress] = useState(false);
   const [postScanReady, setPostScanReady] = useState(false);
   const [loginPaused, setLoginPaused] = useState(false);
 
-  // Warehouse Scanner Power & Login Stage State (เริ่มต้นปิดระบบและไฟคลังทุกครั้งที่เปิดเว็บใหม่)
+  // Warehouse Scanner Power & Login Stage State
   const [scanSystemPoweredOn, setScanSystemPoweredOn] = useState(false);
   const [warehouseLightsOn, setWarehouseLightsOn] = useState(false);
   const [scannerUnlocked, setScannerUnlocked] = useState(false);
@@ -108,6 +165,8 @@ export default function App() {
   const svgStageRef = useRef(null);
   const scannerGroupRef = useRef(null);
   const barcodeTargetRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const enterWarehouseTimerRef = useRef(null);
   const scanTimerRef = useRef(null);
   const typingTimerRef = useRef(null);
   const monitorHideTimerRef = useRef(null);
@@ -126,7 +185,7 @@ export default function App() {
     offsetY: 0
   });
 
-  // Admin-only Staff Register Modal State (locked to role: 'user_shipping')
+  // Admin-only Staff Register Modal State
   const [isRegisterModalOpen, setIsRegisterModalOpen] = useState(false);
   const [staffFullName, setStaffFullName] = useState('');
   const [staffUsername, setStaffUsername] = useState('');
@@ -139,28 +198,25 @@ export default function App() {
   const [loadingApprovalLogs, setLoadingApprovalLogs] = useState(false);
   const [processingRequestId, setProcessingRequestId] = useState(null);
   const [latestIssuedInfo, setLatestIssuedInfo] = useState(null);
-
-  // เก็บวันที่และเวลาหมดอายุที่แอดมินเลือกแยกตาม id ของแต่ละคำขอ { [requestId]: { date: 'YYYY-MM-DD', time: '23:59' } }
   const [requestExpiryMap, setRequestExpiryMap] = useState({});
 
-  // User Request Approval Code Modal State (รองรับทั้ง 1 รายการ และใช้ได้ทั้งวัน/หลายรายการ + ยืนยันตัวตน)
+  // User Request Approval Code Modal State
   const [requestModalItem, setRequestModalItem] = useState(null);
-  const [requestScope, setRequestScope] = useState('single_item'); // 'single_item' | 'daily_multi'
+  const [requestScope, setRequestScope] = useState('single_item');
   const [requestNote, setRequestNote] = useState('');
   const [verifyUsername, setVerifyUsername] = useState('');
   const [verifyPassword, setVerifyPassword] = useState('');
   const [submittingRequest, setSubmittingRequest] = useState(false);
 
-  // หน้าต่างรับรหัสอัตโนมัติ / รายการคำขอของ User
   const [myRequestsModalOpen, setMyRequestsModalOpen] = useState(false);
   const [liveIssuedBanner, setLiveIssuedBanner] = useState(null);
   const seenApprovedIdsRef = useRef(new Set());
 
   const isAdmin = currentUser?.role === 'admin_shipping';
 
-  // --- Stock State ---
-  const [neckTags, setNeckTags] = useState([]);
+  // --- Stock & Import State ---
   const [loading, setLoading] = useState(false);
+  const [importingFile, setImportingFile] = useState(false);
   const [activeTab, setActiveTab] = useState('dashboard');
   const [searchTerm, setSearchTerm] = useState('');
 
@@ -175,13 +231,13 @@ export default function App() {
   const [totalQtyBo, setTotalQtyBo] = useState('');
   const [price, setPrice] = useState('');
 
-  // State สำหรับ Modal กรอกจำนวนขวด และ/หรือ จำนวนลัง โดยตรง (User & Admin)
+  // State สำหรับ Modal กรอกจำนวนขวด และ/หรือ จำนวนลัง โดยตรง
   const [qtyModalItem, setQtyModalItem] = useState(null);
   const [directBottles, setDirectBottles] = useState('');
   const [directCases, setDirectCases] = useState('');
   const [savingDirectQty, setSavingDirectQty] = useState(false);
 
-  // State สำหรับ Modal แก้ไขรายการสินค้า (Admin แก้ได้อิสระ / User ต้องใช้รหัสอนุมัติ)
+  // State สำหรับ Modal แก้ไขรายการสินค้า
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState(null);
   const [approvalCodeInput, setApprovalCodeInput] = useState('');
@@ -246,7 +302,6 @@ export default function App() {
     loginIdle2sTimerRef.current = null;
   }, []);
 
-  // รีเซ็ตตัวจับเวลา 2 วินาทีเมื่อมีการกดหรือกรอกข้อมูลในช่องล็อกอิน
   const touchLoginActivity = useCallback(() => {
     if (!postScanReady) return;
     setLoginPaused(true);
@@ -257,7 +312,6 @@ export default function App() {
     }, 2000);
   }, [postScanReady, clearIdleLoginTimer]);
 
-  // ปิดระบบสแกน ไฟคลัง และซ่อนการ์ดล็อกอินกลับสู่สถานะเริ่มต้น
   const powerOffLoginStage = useCallback((toastTitle, toastMsg, toastIcon = '⏻') => {
     clearScanAnimations();
     clearIdleLoginTimer();
@@ -294,7 +348,6 @@ export default function App() {
     }
   }, [clearIdleLoginTimer, clear2sTimers]);
 
-  // เปิดระบบสแกน ไฟคลัง และแสดงการ์ดล็อกอิน
   const powerOnLoginStage = useCallback((options = {}) => {
     const { unlockImmediately = false, silentToast = false } = options;
     clearScanAnimations();
@@ -335,7 +388,6 @@ export default function App() {
     }
   }, [clearIdleLoginTimer, clear2sTimers]);
 
-  // เมื่อสแกนครบ 2 วินาที: เปิดหน้าจอคอม จำลองกรอกบาร์โค้ดทีละตัวอักษร แจ้งปลดล็อก แล้วหุบหน้าจอลงไวขึ้น (450ms) และเริ่มนับ 20 วินาที
   const finishScanUnlock = () => {
     clearScanAnimations();
     window.clearTimeout(scanRelease2sTimerRef.current);
@@ -508,7 +560,6 @@ export default function App() {
     dragRef.current.pointerId = null;
     abortScanHold();
 
-    // หากปล่อยเมาส์/นิ้วและไม่ได้อยู่ในช่วงที่กำลังสแกนค้าง/จอเด้ง/หุบ ให้เริ่มจับเวลา 2 วินาทีเพื่อกลับมานับเวลาใหม่
     if (!scannerUnlocked && !typingTimerRef.current && !monitorHideTimerRef.current) {
       window.clearTimeout(scanRelease2sTimerRef.current);
       scanRelease2sTimerRef.current = window.setTimeout(() => {
@@ -556,7 +607,6 @@ export default function App() {
     endScannerDrag();
   };
 
-  // สวิตช์เปิด-ปิดคลัง (รวมไฟคลังสินค้า ระบบสแกน และระบบล็อกอิน)
   const handleToggleScanPower = () => {
     if (scanSystemPoweredOn) {
       playScannerTone(420, 120);
@@ -566,11 +616,6 @@ export default function App() {
     }
   };
 
-  // นับเวลาปิดคลังอัตโนมัติ:
-  // - ก่อนสแกน: 10 วินาที
-  // - ระหว่างกระบวนการสแกนจนหน้าจอหุบลง: ไม่นับเวลา (scanInProgress === true) ยกเว้นปล่อยเมาส์เกิน 2 วิจะเริ่มนับใหม่
-  // - หลังหน้าจอหุบลงแล้ว: นับใหม่ 20 วินาที (postScanReady === true)
-  // - เมื่อกดหรือเริ่มกรอกข้อมูลในช่องล็อกอิน: หยุดนับรอบ 20 วินาทีชั่วคราว (loginPaused === true) และหากไม่กรอกเกิน 2 วิจะเริ่มนับใหม่
   useEffect(() => {
     clearIdleLoginTimer();
     if (currentUser || !scanSystemPoweredOn || authLoading || scanInProgress) return;
@@ -602,6 +647,7 @@ export default function App() {
       clearScanAnimations();
       clearIdleLoginTimer();
       clear2sTimers();
+      window.clearTimeout(enterWarehouseTimerRef.current);
     };
   }, [clearIdleLoginTimer, clear2sTimers]);
 
@@ -637,7 +683,6 @@ export default function App() {
     if (!error && data) {
       setApprovalLogs(data);
 
-      // หากเป็นฝั่ง user ให้เด้งแจ้งเตือนรหัสที่เพิ่งได้รับอนุมัติอัตโนมัติ
       if (currentUser && currentUser.role !== 'admin_shipping') {
         const newlyApproved = data.find(
           (row) =>
@@ -653,11 +698,31 @@ export default function App() {
     }
   };
 
+  const fetchSimportNeckTags = async () => {
+    setLoading(true);
+    const { data, error } = await supabase
+      .from('stock_neck_tags')
+      .select('*')
+      .order('id', { ascending: true });
+    if (error) {
+      console.error('Error fetching:', error);
+    } else {
+      setWarehouseStockMap((prev) => ({
+        ...prev,
+        SIMPORT: {
+          ...(prev.SIMPORT || { liquor: [], neck_tags: [], stickers: [] }),
+          neck_tags: data || []
+        }
+      }));
+    }
+    setLoading(false);
+  };
+
   useEffect(() => {
     if (!currentUser) return;
     seenApprovedIdsRef.current = new Set();
     setLiveIssuedBanner(null);
-    fetchNeckTags();
+    fetchSimportNeckTags();
     fetchApprovalLogs();
 
     const channel = supabase
@@ -676,10 +741,26 @@ export default function App() {
     };
   }, [currentUser]);
 
+  const handleSelectWarehouseWithCameraDive = (wh) => {
+    if (enteringWarehouse) return;
+    playScannerTone(1120, 140);
+    setHoveredWarehouseId(wh.id);
+    setEnteringWarehouse({ id: wh.id, name: wh.name });
+
+    window.clearTimeout(enterWarehouseTimerRef.current);
+    enterWarehouseTimerRef.current = window.setTimeout(() => {
+      setSelectedWarehouse(wh.id);
+      setEnteringWarehouse(null);
+      setHoveredWarehouseId(null);
+      setProductCategory('neck_tags');
+      setActiveTab('dashboard');
+      setSearchTerm('');
+    }, 760);
+  };
+
   const pendingRequests = approvalLogs.filter((row) => row.status === 'pending');
   const myRequests = approvalLogs.filter((row) => row.requested_by === currentUser?.username);
 
-  // เข้าสู่ระบบ
   const handleLogin = async (e) => {
     e.preventDefault();
     if (!scanSystemPoweredOn) {
@@ -717,12 +798,15 @@ export default function App() {
       return;
     }
 
+    setSelectedWarehouse(null);
+    setEnteringWarehouse(null);
+    setHoveredWarehouseId(null);
+    setProductCategory('neck_tags');
     setCurrentUser(data);
     setLoginUsername('');
     setLoginPassword('');
   };
 
-  // ลงทะเบียน Staff (เฉพาะ admin_shipping และล็อก role เป็น 'user_shipping')
   const handleRegisterStaff = async (e) => {
     e.preventDefault();
     if (!isAdmin) {
@@ -763,7 +847,6 @@ export default function App() {
     setIsRegisterModalOpen(false);
   };
 
-  // เปิดหน้าต่างขอรหัสอนุมัติสำหรับ User
   const handleOpenRequestCodeModal = (tag) => {
     setRequestModalItem(tag);
     setRequestScope('single_item');
@@ -772,7 +855,6 @@ export default function App() {
     setVerifyPassword('');
   };
 
-  // ส่งคำขอรหัสอนุมัติ (ถ้าขอแบบใช้ได้ทั้งวัน/หลายรายการ ต้องยืนยัน Username + Password ของผู้ขอ)
   const handleSubmitApprovalRequest = async (e) => {
     e.preventDefault();
     if (!requestModalItem || !currentUser) return;
@@ -828,7 +910,6 @@ export default function App() {
     fetchApprovalLogs();
   };
 
-  // แอดมินกดอนุมัติคำขอและสร้างรหัสอนุมัติ (ใช้วันและเวลาที่แอดมินเลือกไว้ก่อนกดอนุมัติ)
   const handleApproveRequest = async (requestRow) => {
     if (!isAdmin) return;
     setProcessingRequestId(requestRow.id);
@@ -871,7 +952,6 @@ export default function App() {
     fetchApprovalLogs();
   };
 
-  // แอดมินกดหยุดการใช้งานของรหัสทันที
   const handleStopApprovalCode = async (row) => {
     if (!isAdmin || !row) return;
     if (!window.confirm(`ยืนยันหยุดการใช้งานรหัส ${row.one_time_code || `#${row.id}`} ทันที?`)) return;
@@ -901,7 +981,6 @@ export default function App() {
     fetchApprovalLogs();
   };
 
-  // แอดมินกดปฏิเสธคำขอ
   const handleRejectRequest = async (requestRow) => {
     if (!isAdmin) return;
     setProcessingRequestId(requestRow.id);
@@ -932,9 +1011,13 @@ export default function App() {
     fetchApprovalLogs();
   };
 
-  // ออกจากระบบ: กลับมาหน้าล็อกอินและคงการ์ดล็อกอินไว้ให้กรอกเปลี่ยนบัญชีได้ทันที
   const handleLogout = () => {
+    window.clearTimeout(enterWarehouseTimerRef.current);
     setCurrentUser(null);
+    setSelectedWarehouse(null);
+    setEnteringWarehouse(null);
+    setHoveredWarehouseId(null);
+    setProductCategory('neck_tags');
     localStorage.removeItem('sanoh_session_user');
     setLoginUsername('');
     setLoginPassword('');
@@ -954,74 +1037,153 @@ export default function App() {
     );
   };
 
-  const fetchNeckTags = async () => {
-    setLoading(true);
-    const { data, error } = await supabase
-      .from('stock_neck_tags')
-      .select('*')
-      .order('id', { ascending: true });
-    if (error) console.error('Error fetching:', error);
-    else setNeckTags(data || []);
-    setLoading(false);
+  // ข้อมูลจะขึ้นเฉพาะโกดังและหมวดหมู่ที่เลือก (SIMPORT -> neck_tags ดึงจาก Supabase; โกดังอื่น/หมวดอื่นเริ่มต้นว่าง)
+  const isSupabaseSimportNeckTag = selectedWarehouse === 'SIMPORT' && productCategory === 'neck_tags';
+  const activeItems = selectedWarehouse
+    ? warehouseStockMap[selectedWarehouse]?.[productCategory] || []
+    : [];
+
+  const updateActiveWarehouseItems = (updater) => {
+    if (!selectedWarehouse) return;
+    setWarehouseStockMap((prev) => {
+      const currentWh = prev[selectedWarehouse] || { liquor: [], neck_tags: [], stickers: [] };
+      const currentList = currentWh[productCategory] || [];
+      const nextList = typeof updater === 'function' ? updater(currentList) : updater;
+      return {
+        ...prev,
+        [selectedWarehouse]: {
+          ...currentWh,
+          [productCategory]: nextList
+        }
+      };
+    });
   };
 
-  // เพิ่มข้อมูล Neck Tag ใหม่
+  const handleImportFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedWarehouse) return;
+
+    setImportingFile(true);
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array' });
+      const firstSheetName = workbook.SheetNames[0];
+      const worksheet = workbook.Sheets[firstSheetName];
+      const rows = XLSX.utils.sheet_to_json(worksheet, { defval: '' });
+
+      if (!rows.length) {
+        alert('ไม่พบข้อมูลแถวในไฟล์ที่เลือก');
+        return;
+      }
+
+      const maxId = activeItems.reduce((max, item) => {
+        const currentId = parseInt(item.id, 10);
+        return !isNaN(currentId) && currentId > max ? currentId : max;
+      }, 0);
+
+      let nextNum = maxId + 1;
+      const nowStamp = formatNowThaiStamp();
+
+      const preparedRows = rows
+        .map((row) => {
+          const name = pickField(row, ['Product Name', 'product_name', 'ชื่อผลิตภัณฑ์', 'ชื่อสินค้า', 'Name']);
+          if (!name) return null;
+
+          return {
+            id: String(nextNum++),
+            "Date IN": pickField(row, ['Date IN', 'date_in', 'วันที่รับเข้า', 'Date'], nowStamp),
+            "Product Code": pickField(row, ['Product Code', 'product_code', 'รหัสสินค้า', 'Code'], '-'),
+            "Cutom No.": pickField(row, ['Cutom No.', 'Custom No.', 'custom_no', 'เลขที่ใบขน'], '-'),
+            "Ref Doc.": pickField(row, ['Ref Doc.', 'ref_doc', 'เลขที่อ้างอิง'], '-'),
+            "Product Name": name,
+            "Total Qty": pickField(row, ['Total Qty', 'total_qty', 'จำนวนลัง', 'Cases'], '0'),
+            "Uom": pickField(row, ['Uom', 'uom'], 'CASES'),
+            "Total Qty_BO": pickField(row, ['Total Qty_BO', 'total_qty_bo', 'จำนวนขวด', 'Bottles'], '0'),
+            "Uom_1": pickField(row, ['Uom_1', 'uom_1'], 'BOTTS'),
+            "Price": pickField(row, ['Price', 'price', 'ราคา', 'ราคาต่อขวด'], '0')
+          };
+        })
+        .filter(Boolean);
+
+      if (!preparedRows.length) {
+        alert('ไม่พบคอลัมน์ชื่อสินค้า (Product Name / ชื่อผลิตภัณฑ์) ที่มีข้อมูลในไฟล์');
+        return;
+      }
+
+      if (isSupabaseSimportNeckTag) {
+        const { error } = await supabase.from('stock_neck_tags').insert(preparedRows);
+        if (error) {
+          alert('นำเข้าไฟล์ไม่สำเร็จ: ' + error.message);
+        } else {
+          alert(`นำเข้าข้อมูล neck tags ของ SIMPORT สำเร็จ ${preparedRows.length} รายการ`);
+          fetchSimportNeckTags();
+        }
+      } else {
+        updateActiveWarehouseItems((prevList) => [...prevList, ...preparedRows]);
+        alert(`นำเข้าข้อมูลลงโกดัง ${selectedWarehouse} (${STOCK_CATEGORIES.find((c) => c.id === productCategory)?.label}) สำเร็จ ${preparedRows.length} รายการ`);
+      }
+    } catch (err) {
+      alert('ไม่สามารถอ่านไฟล์ได้: ' + (err?.message || 'ไฟล์ไม่ถูกต้อง'));
+    } finally {
+      setImportingFile(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
   const handleAddTag = async (e) => {
     e.preventDefault();
-    if (!productName) return alert('กรุณากรอกชื่อผลิตภัณฑ์ (Product Name)');
+    if (!productName || !selectedWarehouse) return alert('กรุณากรอกชื่อผลิตภัณฑ์ (Product Name)');
 
-    const maxId = neckTags.reduce((max, item) => {
+    const maxId = activeItems.reduce((max, item) => {
       const currentId = parseInt(item.id, 10);
       return !isNaN(currentId) && currentId > max ? currentId : max;
     }, 0);
     const nextId = String(maxId + 1);
+    const formattedDate = dateIn || formatNowThaiStamp();
 
-    const now = new Date();
-    const formattedDate =
-      dateIn ||
-      `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()} ${String(now.getHours()).padStart(2, '0')}.${String(now.getMinutes()).padStart(2, '0')}.${String(now.getSeconds()).padStart(2, '0')}`;
+    const newRecord = {
+      id: nextId,
+      "Date IN": formattedDate,
+      "Product Code": productCode || '-',
+      "Cutom No.": customNo || '-',
+      "Ref Doc.": refDoc || '-',
+      "Product Name": productName,
+      "Total Qty": totalQty || '0',
+      "Uom": 'CASES',
+      "Total Qty_BO": totalQtyBo || '0',
+      "Uom_1": 'BOTTS',
+      "Price": price || '0'
+    };
 
-    const { error } = await supabase.from('stock_neck_tags').insert([
-      {
-        id: nextId,
-        "Date IN": formattedDate,
-        "Product Code": productCode || '-',
-        "Cutom No.": customNo || '-',
-        "Ref Doc.": refDoc || '-',
-        "Product Name": productName,
-        "Total Qty": totalQty || '0',
-        "Uom": 'CASES',
-        "Total Qty_BO": totalQtyBo || '0',
-        "Uom_1": 'BOTTS',
-        "Price": price || '0'
+    if (isSupabaseSimportNeckTag) {
+      const { error } = await supabase.from('stock_neck_tags').insert([newRecord]);
+      if (error) {
+        alert('เกิดข้อผิดพลาดในการบันทึก: ' + error.message);
+        console.error(error);
+        return;
       }
-    ]);
-
-    if (error) {
-      alert('เกิดข้อผิดพลาดในการบันทึก: ' + error.message);
-      console.error(error);
+      fetchSimportNeckTags();
     } else {
-      setDateIn('');
-      setProductCode('');
-      setCustomNo('');
-      setRefDoc('');
-      setProductName('');
-      setTotalQty('');
-      setTotalQtyBo('');
-      setPrice('');
-      setIsModalOpen(false);
-      fetchNeckTags();
+      updateActiveWarehouseItems((prevList) => [...prevList, newRecord]);
     }
+
+    setDateIn('');
+    setProductCode('');
+    setCustomNo('');
+    setRefDoc('');
+    setProductName('');
+    setTotalQty('');
+    setTotalQtyBo('');
+    setPrice('');
+    setIsModalOpen(false);
   };
 
-  // เปิดหน้าต่างพิมพ์จำนวนขวด / จำนวนลัง โดยตรง
   const openDirectQtyModal = (item) => {
     setQtyModalItem(item);
     setDirectBottles(String(item["Total Qty_BO"] ?? '0'));
     setDirectCases(String(item["Total Qty"] ?? '0'));
   };
 
-  // บันทึกจำนวนขวด และ/หรือ จำนวนลัง แบบพิมพ์ตัวเลขลงไปโดยตรง
   const handleDirectQtySubmit = async (e) => {
     e.preventDefault();
     if (!qtyModalItem) return;
@@ -1037,24 +1199,35 @@ export default function App() {
     }
 
     setSavingDirectQty(true);
-    const { error } = await supabase
-      .from('stock_neck_tags')
-      .update({
-        "Total Qty_BO": String(parsedBottles),
-        "Total Qty": String(parsedCases)
-      })
-      .eq('id', qtyModalItem.id);
-    setSavingDirectQty(false);
+    if (isSupabaseSimportNeckTag) {
+      const { error } = await supabase
+        .from('stock_neck_tags')
+        .update({
+          "Total Qty_BO": String(parsedBottles),
+          "Total Qty": String(parsedCases)
+        })
+        .eq('id', qtyModalItem.id);
+      setSavingDirectQty(false);
 
-    if (error) {
-      alert('บันทึกจำนวนไม่สำเร็จ: ' + error.message);
+      if (error) {
+        alert('บันทึกจำนวนไม่สำเร็จ: ' + error.message);
+      } else {
+        setQtyModalItem(null);
+        fetchSimportNeckTags();
+      }
     } else {
+      updateActiveWarehouseItems((prevList) =>
+        prevList.map((row) =>
+          String(row.id) === String(qtyModalItem.id)
+            ? { ...row, "Total Qty_BO": String(parsedBottles), "Total Qty": String(parsedCases) }
+            : row
+        )
+      );
+      setSavingDirectQty(false);
       setQtyModalItem(null);
-      fetchNeckTags();
     }
   };
 
-  // เปิดหน้าต่างแก้ไขรายการสินค้า (ถ้ามีรหัสอนุมัติที่ยังใช้งานได้ของตัวเอง ให้เติมอัตโนมัติให้ด้วย)
   const handleOpenEditModal = (tag) => {
     setEditingItem(tag);
     if (!isAdmin) {
@@ -1082,7 +1255,6 @@ export default function App() {
     setIsEditModalOpen(true);
   };
 
-  // บันทึกการแก้ไขรายการสินค้า (Admin แก้ได้อิสระ / User ตรวจสอบรหัส 1 รายการ หรือ รหัสตามวันที่กำหนด)
   const handleSaveEdit = async (e) => {
     e.preventDefault();
     if (!editingItem || !currentUser) return;
@@ -1118,7 +1290,44 @@ export default function App() {
 
     setSavingEdit(true);
 
-    // กรณีเป็น Admin: แก้ไขได้อิสระไม่ต้องใช้รหัส และบันทึกประวัติการแก้ลง edit_audit_logs
+    if (!isSupabaseSimportNeckTag) {
+      if (!isAdmin) {
+        const normalizedCode = approvalCodeInput.trim().toUpperCase();
+        if (!normalizedCode) {
+          setSavingEdit(false);
+          return alert('กรุณากรอกรหัสอนุมัติ (Approval Code) ที่ได้รับจากแอดมิน');
+        }
+        const { data: codeRecord, error: lookupError } = await supabase
+          .from('edit_audit_logs')
+          .select('id, one_time_code, code_scope, used_item_ids, target_item_id, status, used, expires_at')
+          .eq('one_time_code', normalizedCode)
+          .maybeSingle();
+
+        if (lookupError || !codeRecord || codeRecord.status !== 'approved' || codeRecord.used) {
+          setSavingEdit(false);
+          return alert('รหัสอนุมัติไม่ถูกต้องหรือถูกใช้งานไปแล้ว');
+        }
+        if (codeRecord.expires_at && new Date(codeRecord.expires_at).getTime() <= Date.now()) {
+          setSavingEdit(false);
+          return alert('รหัสอนุมัตินี้หมดอายุแล้ว');
+        }
+        if (codeRecord.code_scope !== 'daily_multi') {
+          await supabase
+            .from('edit_audit_logs')
+            .update({ used: true, used_at: new Date().toISOString() })
+            .eq('id', codeRecord.id);
+        }
+      }
+
+      updateActiveWarehouseItems((prevList) =>
+        prevList.map((row) => (String(row.id) === String(editingItem.id) ? { ...row, ...newValues } : row))
+      );
+      setSavingEdit(false);
+      setIsEditModalOpen(false);
+      setEditingItem(null);
+      return;
+    }
+
     if (isAdmin) {
       const { error: updateError } = await supabase
         .from('stock_neck_tags')
@@ -1150,13 +1359,12 @@ export default function App() {
       } else {
         setIsEditModalOpen(false);
         setEditingItem(null);
-        fetchNeckTags();
+        fetchSimportNeckTags();
         fetchApprovalLogs();
       }
       return;
     }
 
-    // กรณีเป็น User: ต้องกรอกรหัสอนุมัติที่ได้รับอนุมัติ ถูกเปิดใช้งานอยู่ และยังไม่หมดเวลา
     const normalizedCode = approvalCodeInput.trim().toUpperCase();
     if (!normalizedCode) {
       setSavingEdit(false);
@@ -1189,7 +1397,6 @@ export default function App() {
 
     const isDailyMulti = codeRecord.code_scope === 'daily_multi';
 
-    // ถ้าเป็นรหัสแบบ 1 รหัสต่อ 1 รายการ ให้ตรวจว่าตรงกับรายการที่ขอไว้หรือไม่
     if (!isDailyMulti && codeRecord.target_item_id && String(codeRecord.target_item_id) !== String(editingItem.id)) {
       setSavingEdit(false);
       alert(`รหัสนี้ระบุไว้สำหรับแก้ไขรายการ #${codeRecord.target_item_id} เท่านั้น`);
@@ -1244,47 +1451,56 @@ export default function App() {
       if (!isDailyMulti) setApprovalCodeInput('');
       setIsEditModalOpen(false);
       setEditingItem(null);
-      fetchNeckTags();
+      fetchSimportNeckTags();
       fetchApprovalLogs();
     }
   };
 
-  // เพิ่ม/ลดจำนวนขวด (+/-)
   const handleUpdateStock = async (id, newQty) => {
     if (newQty < 0) return;
-    const { error } = await supabase
-      .from('stock_neck_tags')
-      .update({ "Total Qty_BO": String(newQty) })
-      .eq('id', id);
-    if (error) alert('เกิดข้อผิดพลาดในการอัปเดต: ' + error.message);
-    else fetchNeckTags();
+    if (isSupabaseSimportNeckTag) {
+      const { error } = await supabase
+        .from('stock_neck_tags')
+        .update({ "Total Qty_BO": String(newQty) })
+        .eq('id', id);
+      if (error) alert('เกิดข้อผิดพลาดในการอัปเดต: ' + error.message);
+      else fetchSimportNeckTags();
+    } else {
+      updateActiveWarehouseItems((prevList) =>
+        prevList.map((row) => (String(row.id) === String(id) ? { ...row, "Total Qty_BO": String(newQty) } : row))
+      );
+    }
   };
 
-  // ลบรายการ (จำกัดสิทธิ์เฉพาะ admin_shipping)
   const handleDeleteTag = async (id, name) => {
     if (!isAdmin) {
       return alert('สิทธิ์ไม่เพียงพอ: การลบรายการสินค้าสงวนไว้สำหรับผู้ดูแลระบบ (admin_shipping) เท่านั้น');
     }
     if (!window.confirm(`ยืนยันการลบรายการ "${name}" ออกจากระบบ?`)) return;
-    const { error } = await supabase
-      .from('stock_neck_tags')
-      .delete()
-      .eq('id', id);
-    if (error) alert('เกิดข้อผิดพลาดในการลบ: ' + error.message);
-    else fetchNeckTags();
+
+    if (isSupabaseSimportNeckTag) {
+      const { error } = await supabase
+        .from('stock_neck_tags')
+        .delete()
+        .eq('id', id);
+      if (error) alert('เกิดข้อผิดพลาดในการลบ: ' + error.message);
+      else fetchSimportNeckTags();
+    } else {
+      updateActiveWarehouseItems((prevList) => prevList.filter((row) => String(row.id) !== String(id)));
+    }
   };
 
-  // ส่งออกข้อมูลเป็น CSV
   const handleExportCSV = () => {
     const headers = ['id,Date IN,Product Code,Cutom No.,Ref Doc.,Product Name,Total Qty,Uom,Total Qty_BO,Uom_1,Price'];
-    const rows = neckTags.map(t =>
+    const rows = activeItems.map(t =>
       `"${t.id || ''}","${t["Date IN"] || ''}","${t["Product Code"] || ''}","${t["Cutom No."] || ''}","${t["Ref Doc."] || ''}","${t["Product Name"] || ''}","${t["Total Qty"] || '0'}","${t["Uom"] || 'CASES'}","${t["Total Qty_BO"] || '0'}","${t["Uom_1"] || 'BOTTS'}","${t["Price"] || '0'}"`
     );
     const csvContent = "data:text/csv;charset=utf-8,\uFEFF" + [headers, ...rows].join("\n");
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement("a");
     link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `sanoh_stock_neck_tags_${new Date().toISOString().slice(0, 10)}.csv`);
+    const whSlug = (selectedWarehouse || 'all').toLowerCase().replace(/\s+/g, '_');
+    link.setAttribute("download", `sanoh_${whSlug}_${productCategory}_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1298,7 +1514,6 @@ export default function App() {
 
     return (
       <div className="min-h-screen bg-[#050403] text-stone-100 flex flex-col justify-between relative overflow-x-hidden selection:bg-orange-500 selection:text-stone-950">
-        {/* Background Ambient Warm Orange Glow */}
         <div
           className={`fixed inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-orange-950/35 via-[#060504] to-black pointer-events-none transition-opacity duration-700 z-0 ${
             warehouseLightsOn ? 'opacity-100' : 'opacity-20'
@@ -1310,7 +1525,6 @@ export default function App() {
           }`}
         />
 
-        {/* Toast Notification */}
         {scannerToast && (
           <div className="fixed top-5 left-1/2 -translate-x-1/2 z-50 min-w-[320px] max-w-lg bg-[#100c09]/95 backdrop-blur-md border border-orange-500/30 text-stone-100 px-5 py-3.5 rounded-2xl shadow-2xl flex items-center gap-3.5">
             <div className="w-9 h-9 rounded-xl bg-orange-500/20 text-orange-400 flex items-center justify-center shrink-0 font-bold">
@@ -1323,7 +1537,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Top Header */}
         <header className="relative z-20 w-full max-w-7xl mx-auto px-6 py-5 flex items-center justify-between">
           <div className="flex items-center gap-3.5">
             <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-orange-500 via-amber-500 to-orange-600 p-0.5 shadow-lg shadow-orange-500/25">
@@ -1382,9 +1595,7 @@ export default function App() {
           </div>
         </header>
 
-        {/* Main Grid */}
         <main className="relative z-10 w-full max-w-7xl mx-auto px-4 sm:px-6 py-4 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
-          {/* Left Stage: Warehouse Stage */}
           <section
             className={`${
               scanSystemPoweredOn ? 'lg:col-span-7' : 'lg:col-span-12'
@@ -1394,14 +1605,12 @@ export default function App() {
                 : 'bg-[#030202]/90 border-stone-800/80'
             }`}
           >
-            {/* Guidance Banner */}
             {scanSystemPoweredOn && !scannerUnlocked && (
               <div className="mb-2 z-20 bg-orange-500/10 border border-orange-500/35 text-orange-300 font-medium text-xs px-4 py-2 rounded-xl backdrop-blur-md flex items-center gap-2 animate-bounce">
                 <span>🎯 ลาก <b>เครื่องสแกน</b> ไปทาบที่แถบบาร์โค้ดบนกล่องค้างไว้ <b>2 วินาที</b></span>
               </div>
             )}
 
-            {/* Telemetry Panel */}
             <div className="absolute top-4 left-4 z-10 font-mono text-[11px] text-stone-400 bg-[#100c09]/85 backdrop-blur-md border border-stone-800 rounded-xl p-3 space-y-1 shadow-lg hidden sm:block">
               <div className="flex items-center gap-2">
                 <span className="text-stone-500">SCAN_POWER:</span>
@@ -1417,7 +1626,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Scanning Floating HUD */}
             {scanSystemPoweredOn && isScanningHold && (
               <div className="mb-1 z-30 bg-[#100c09]/95 border border-orange-500/40 text-orange-400 font-mono text-xs px-4 py-2 rounded-2xl backdrop-blur-md shadow-2xl flex items-center gap-3">
                 <div className="flex items-center gap-1.5 font-bold">
@@ -1434,7 +1642,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Warehouse SVG Stage */}
             <div className="relative w-full max-w-[580px] h-[360px] sm:h-[400px] flex items-center justify-center">
               <svg
                 ref={svgStageRef}
@@ -1469,7 +1676,6 @@ export default function App() {
                   </linearGradient>
                 </defs>
 
-                {/* 1. Spotlights (เปิด/ปิดตามไฟคลังสินค้า) */}
                 <g className={`transition-opacity duration-500 pointer-events-none ${warehouseLightsOn ? 'opacity-100' : 'opacity-0'}`}>
                   <polygon points="150,45 210,45 345,372 15,372" fill="url(#spotCoreGlow1)" />
                   <ellipse cx="180" cy="366" rx="155" ry="20" fill="#fb923c" fillOpacity="0.16" />
@@ -1480,11 +1686,9 @@ export default function App() {
                   <ellipse cx="440" cy="366" rx="145" ry="20" fill="#f97316" fillOpacity="0.16" />
                 </g>
 
-                {/* Ceiling Truss */}
                 <line x1="20" y1="20" x2="580" y2="20" stroke="#29201a" strokeWidth="6" strokeLinecap="round" />
                 <line x1="20" y1="20" x2="580" y2="20" stroke="#44352b" strokeWidth="2" strokeDasharray="12 8" />
 
-                {/* Spotlight Fixtures */}
                 <g>
                   <line x1="180" y1="20" x2="180" y2="35" stroke="#57463a" strokeWidth="4" />
                   <path d="M 160 35 L 200 35 L 215 50 L 145 50 Z" fill="url(#metalDarkGrad)" stroke="#57463a" strokeWidth="1.5" />
@@ -1497,7 +1701,6 @@ export default function App() {
                   <ellipse cx="440" cy="50" rx="30" ry="5" fill={warehouseLightsOn ? '#fff7ed' : '#292524'} />
                 </g>
 
-                {/* 2. Scanner Dock Cradle */}
                 <g>
                   <rect x="50" y="270" width="45" height="55" rx="8" fill="url(#metalDarkGrad)" stroke="#3f3127" strokeWidth="2" />
                   <rect x="58" y="260" width="29" height="15" rx="4" fill="#120d0a" stroke="#57463a" />
@@ -1505,7 +1708,6 @@ export default function App() {
                   <text x="72.5" y="316" fontFamily="monospace" fontSize="6" fill="#78716c" textAnchor="middle">DOCK</text>
                 </g>
 
-                {/* 3. Conveyor Belt */}
                 <g>
                   <rect x="130" y="315" width="440" height="36" rx="8" fill="#140f0c" stroke="#29201a" strokeWidth="3" />
                   <rect x="140" y="319" width="420" height="14" rx="4" fill="#070504" />
@@ -1530,7 +1732,6 @@ export default function App() {
                   <rect x="510" y="351" width="14" height="40" fill="#29201a" rx="2" />
                 </g>
 
-                {/* 4. Cargo Box & Barcode Target */}
                 <g opacity={scanSystemPoweredOn ? 1 : 0.45}>
                   <ellipse cx="280" cy="320" rx="50" ry="7" fill="#000000" fillOpacity="0.65" />
                   <rect x="230" y="215" width="100" height="100" rx="8" fill="url(#cardboardGrad)" stroke="#78350f" strokeWidth="2" />
@@ -1580,7 +1781,6 @@ export default function App() {
                   )}
                 </g>
 
-                {/* 5. Draggable Scanner (รองรับทั้งเมาส์และทัชสกรีนมือถือโดยไม่เลื่อนหน้าจอ) */}
                 <g
                   ref={scannerGroupRef}
                   className="touch-none select-none"
@@ -1617,7 +1817,6 @@ export default function App() {
               </svg>
             </div>
 
-            {/* สวิตช์เปิด-ปิดคลัง */}
             <div className="mt-2 flex items-center justify-center z-10">
               <button
                 type="button"
@@ -1634,7 +1833,6 @@ export default function App() {
             </div>
           </section>
 
-          {/* Pop-up Industrial Computer Monitor Overlay */}
           {monitorOpen && (
             <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[92%] max-w-lg bg-[#100c09] border-4 border-orange-500/40 rounded-3xl p-5 shadow-2xl">
               <div className="flex items-center justify-between pb-3 mb-3 border-b border-stone-800">
@@ -1677,11 +1875,9 @@ export default function App() {
             </div>
           )}
 
-          {/* Right Stage: Login Form Card (ซ่อนเมื่อปิดระบบสแกน และแสดงเมื่อเปิดระบบสแกน) */}
           {scanSystemPoweredOn && (
             <section className="lg:col-span-5 flex flex-col items-center">
               <div className="w-full max-w-md flex flex-col">
-                {/* ตัวเลขนับถอยหลังมุมขวาเหนือการ์ดล็อกอิน ขนาดกำลังดี สีจาง ไม่มีพื้นหลัง */}
                 <div className="h-6 mb-1.5 pr-1 flex items-center justify-end">
                   {showCountdownNumber && (
                     <span className="text-stone-400/65 font-mono font-semibold text-lg leading-none tracking-wider select-none">
@@ -1814,19 +2010,231 @@ export default function App() {
     );
   }
 
-  // คำนวณสถิติรวม
-  const totalBottles = neckTags.reduce((sum, item) => sum + (parseFloat(item["Total Qty_BO"]) || 0), 0);
-  const totalCases = neckTags.reduce((sum, item) => sum + (parseFloat(item["Total Qty"]) || 0), 0);
-  const totalStockValue = neckTags.reduce((sum, item) => {
+  // --- หน้าเลือกโกดัง 3 บริษัท สไตล์คลังสินค้าประตูม้วนเหล็ก + ลูกเล่นประตูเปิดครึ่ง/เปิดสุด + กล้องพุ่งเข้าโกดัง ---
+  if (!selectedWarehouse) {
+    return (
+      <div className="min-h-screen bg-[#0c1524] text-white font-sans relative overflow-x-hidden selection:bg-orange-500 selection:text-stone-950">
+        {/* ท้องฟ้าและบรรยากาศคลังสินค้าด้านนอก */}
+        <div
+          className={`fixed inset-0 bg-gradient-to-b from-[#1e4d92] via-[#122647] to-[#0b0d10] transition-all duration-700 pointer-events-none z-0 ${
+            enteringWarehouse ? 'scale-125 brightness-125' : 'scale-100'
+          }`}
+        />
+        <div className="fixed inset-x-0 bottom-0 h-44 bg-gradient-to-t from-stone-950 via-stone-900/95 to-transparent border-t border-stone-700/60 pointer-events-none z-0" />
+
+        {/* เอฟเฟกต์กล้องพุ่งเข้าโกดังเมื่อกดเลือก */}
+        {enteringWarehouse && (
+          <div className="fixed inset-0 z-50 pointer-events-none flex flex-col items-center justify-center bg-orange-500/15 backdrop-blur-[2px] animate-pulse">
+            <div className="px-6 py-3 rounded-2xl bg-[#090706]/90 border-2 border-orange-400 shadow-2xl text-center">
+              <p className="text-xs font-mono font-bold text-orange-300 tracking-widest">
+                CAMERA DIVE • ENTERING BAY
+              </p>
+              <p className="text-xl font-black text-white mt-0.5">
+                {enteringWarehouse.name}
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div
+          className={`relative z-10 max-w-6xl mx-auto px-4 sm:px-6 py-7 transition-all duration-700 ease-in ${
+            enteringWarehouse ? 'scale-125 opacity-0 translate-y-4' : 'scale-100 opacity-100'
+          }`}
+        >
+          <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-white/20 bg-slate-950/55 backdrop-blur-md px-5 py-4 rounded-2xl shadow-xl">
+            <div className="flex items-center gap-3.5">
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-orange-500 via-amber-400 to-orange-600 p-0.5 shadow-lg">
+                <div className="w-full h-full bg-slate-950 rounded-[14px] flex items-center justify-center text-orange-400">
+                  <Warehouse size={24} />
+                </div>
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-mono font-extrabold tracking-wider text-amber-300 uppercase">
+                    WAREHOUSE GATEWAY
+                  </span>
+                  <span className="px-2.5 py-0.5 text-[11px] font-mono font-bold rounded-full bg-orange-500/25 text-orange-200 border border-orange-400/50">
+                    {currentUser.role} ({currentUser.full_name})
+                  </span>
+                </div>
+                <h1 className="text-xl sm:text-2xl font-black text-white mt-0.5">
+                  เลือกโกดังบริษัทเพื่อเข้าดูสต็อก
+                </h1>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="self-start sm:self-auto bg-rose-950/90 hover:bg-rose-900 text-rose-100 border border-rose-400/60 font-bold px-4 py-2.5 rounded-xl text-sm transition flex items-center gap-2 cursor-pointer shadow-md"
+            >
+              <LogOut size={16} className="text-rose-300" /> ออกจากระบบ
+            </button>
+          </header>
+
+          {/* อาคารคลังสินค้าสีขาวหลังคาเมทัลชีทสไตล์รูปที่แนบ + ประตูม้วนเหล็ก 3 ช่อง */}
+          <div className="mt-7 bg-[#f3f5f8] text-stone-900 rounded-3xl border-2 border-white/80 shadow-2xl overflow-hidden">
+            {/* หลังคาและกันสาดโครงเหล็กสไตล์คลังสินค้า */}
+            <div className="bg-gradient-to-r from-slate-200 via-white to-slate-200 border-b-4 border-slate-400 px-5 py-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="px-2.5 py-1 rounded-md bg-slate-900 text-amber-300 font-mono text-xs font-extrabold">
+                  SANOH LOGISTICS FACILITY
+                </span>
+                <span className="text-xs font-bold text-slate-700">
+                  ชี้เมาส์เพื่อเปิดประตูเหล็กครึ่งบาน • คลิกเพื่อเปิดสุดและพุ่งกล้องเข้าโกดัง
+                </span>
+              </div>
+              <span className="text-xs font-semibold text-rose-700 bg-rose-100 border border-rose-300 px-2.5 py-0.5 rounded-full">
+                SIMPORT มีข้อมูลพร้อม • โกดังอื่นยังว่าง
+              </span>
+            </div>
+
+            {/* แถบขอบชานโหลดสินค้าสีแดง-ขาว */}
+            <div
+              className="h-3 w-full"
+              style={{
+                backgroundImage: 'repeating-linear-gradient(90deg, #dc2626 0px, #dc2626 18px, #ffffff 18px, #ffffff 36px)'
+              }}
+            />
+
+            <div className="p-5 sm:p-7 grid grid-cols-1 md:grid-cols-3 gap-6 bg-gradient-to-b from-slate-100 to-stone-300">
+              {WAREHOUSES.map((wh, idx) => {
+                const isHovered = hoveredWarehouseId === wh.id;
+                const isEntering = enteringWarehouse?.id === wh.id;
+                // ประตูเปิด 50% เมื่อชี้เมาส์ และเปิด 100% เมื่อกดเลือกเข้าโกดัง
+                const shutterOpenPercent = isEntering ? 100 : isHovered ? 50 : 0;
+
+                return (
+                  <div
+                    key={wh.id}
+                    role="button"
+                    tabIndex={0}
+                    onMouseEnter={() => {
+                      if (!enteringWarehouse) {
+                        setHoveredWarehouseId(wh.id);
+                        playScannerTone(640 + idx * 90, 55);
+                      }
+                    }}
+                    onMouseLeave={() => {
+                      if (!enteringWarehouse) setHoveredWarehouseId(null);
+                    }}
+                    onClick={() => handleSelectWarehouseWithCameraDive(wh)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleSelectWarehouseWithCameraDive(wh);
+                      }
+                    }}
+                    className={`group rounded-2xl bg-white border-2 transition-all duration-300 shadow-xl overflow-hidden cursor-pointer flex flex-col justify-between ${
+                      isEntering
+                        ? 'border-orange-500 scale-105 ring-4 ring-orange-400/50 z-20'
+                        : isHovered
+                        ? 'border-orange-500 -translate-y-1.5 shadow-2xl'
+                        : 'border-slate-300 hover:border-orange-400'
+                    }`}
+                  >
+                    <div>
+                      {/* หัวเสาอาคารและป้ายบริษัท */}
+                      <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between border-b-2 border-orange-500">
+                        <div>
+                          <span className="text-[10px] font-mono font-bold text-amber-300">
+                            โกดังที่ {idx + 1} • {wh.code}
+                          </span>
+                          <h2 className="text-lg font-black tracking-wide text-white group-hover:text-orange-300 transition-colors">
+                            {wh.name}
+                          </h2>
+                        </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                            wh.id === 'SIMPORT'
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/50'
+                              : 'bg-slate-700 text-slate-200 border border-slate-500'
+                          }`}
+                        >
+                          {wh.id === 'SIMPORT' ? 'มีข้อมูล' : 'ยังไม่มีข้อมูล'}
+                        </span>
+                      </div>
+
+                      {/* ช่องประตูเหล็กม้วน (Roller Shutter Bay) */}
+                      <div className="relative h-44 bg-gradient-to-b from-amber-100/80 via-slate-800 to-slate-950 overflow-hidden border-b-4 border-slate-800">
+                        {/* โครงชั้นวางและแสงไฟด้านในโกดังที่จะโผล่เมื่อประตูเหล็กเปิด */}
+                        <div className="absolute inset-0 flex flex-col justify-between p-3 bg-[radial-gradient(circle_at_top,_rgba(251,146,60,0.45),_rgba(15,23,42,0.96)_72%)]">
+                          <div className="flex items-center justify-between text-[10px] font-mono text-amber-200/90">
+                            <span>INSIDE BAY • {wh.name}</span>
+                            <span>{shutterOpenPercent}% OPEN</span>
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2 my-auto opacity-85">
+                            <div className="h-12 rounded bg-amber-500/20 border border-amber-300/30 flex items-center justify-center text-[10px] font-bold text-amber-200">
+                              RACK A
+                            </div>
+                            <div className="h-12 rounded bg-orange-500/25 border border-orange-300/35 flex items-center justify-center text-[10px] font-bold text-orange-200">
+                              STOCK
+                            </div>
+                            <div className="h-12 rounded bg-amber-500/20 border border-amber-300/30 flex items-center justify-center text-[10px] font-bold text-amber-200">
+                              RACK B
+                            </div>
+                          </div>
+
+                          <div className="text-center text-[11px] font-bold text-orange-300">
+                            {isEntering ? 'กำลังพุ่งกล้องเข้าสู่โกดัง...' : 'พร้อมเปิดประตูเข้าสู่คลังสินค้า'}
+                          </div>
+                        </div>
+
+                        {/* บานประตูเหล็กม้วนสีเข้มที่เลื่อนเปิดขึ้น */}
+                        <div
+                          className="absolute inset-x-0 top-0 h-full bg-gradient-to-b from-slate-700 via-slate-800 to-slate-900 border-b-4 border-amber-400 transition-transform duration-500 ease-out flex flex-col justify-between shadow-inner"
+                          style={{
+                            transform: `translateY(-${shutterOpenPercent}%)`,
+                            backgroundImage:
+                              'repeating-linear-gradient(180deg, rgba(255,255,255,0.06) 0px, rgba(255,255,255,0.06) 2px, rgba(0,0,0,0.35) 2px, rgba(0,0,0,0.35) 10px)'
+                          }}
+                        >
+                          <div className="px-3 py-1.5 bg-slate-950/75 text-[10px] font-mono text-slate-300 flex justify-between">
+                            <span>STEEL SHUTTER</span>
+                            <span>{wh.code}</span>
+                          </div>
+                          <div className="mx-auto mb-2 px-3 py-0.5 rounded bg-slate-950/90 border border-slate-600 text-[10px] font-bold text-amber-300">
+                            {isHovered ? 'เปิดครึ่งบานแล้ว • คลิกเข้าโกดัง' : 'ชี้เมาส์เพื่อเปิดประตู'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* รายละเอียดบริษัท */}
+                      <div className="p-4">
+                        <p className="text-xs font-extrabold text-slate-900">{wh.subtitle}</p>
+                        <p className="text-xs text-slate-600 mt-1">{wh.desc}</p>
+                      </div>
+                    </div>
+
+                    <div className="px-4 pb-4">
+                      <div className="w-full py-2.5 px-4 rounded-xl bg-orange-500 group-hover:bg-orange-400 text-stone-950 font-extrabold text-xs flex items-center justify-between transition shadow-md">
+                        <span>เข้าสู่โกดัง {wh.name}</span>
+                        <span>เปิดประตู →</span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // คำนวณสถิติรวมของโกดังและหมวดหมู่ที่เลือกอยู่
+  const totalBottles = activeItems.reduce((sum, item) => sum + (parseFloat(item["Total Qty_BO"]) || 0), 0);
+  const totalCases = activeItems.reduce((sum, item) => sum + (parseFloat(item["Total Qty"]) || 0), 0);
+  const totalStockValue = activeItems.reduce((sum, item) => {
     const qty = parseFloat(item["Total Qty_BO"]) || 0;
     const unitPrice = parseFloat(item["Price"]) || 0;
     return sum + (qty * unitPrice);
   }, 0);
 
-  const lowStockItems = neckTags.filter(item => (parseFloat(item["Total Qty_BO"]) || 0) <= 5);
+  const lowStockItems = activeItems.filter(item => (parseFloat(item["Total Qty_BO"]) || 0) <= 5);
 
-  // ระบบค้นหาแบบยืดหยุ่น
-  const filteredTags = neckTags.filter((item) => {
+  const filteredTags = activeItems.filter((item) => {
     if (!searchTerm.trim()) return true;
     const searchableText = [
       item.id,
@@ -1845,16 +2253,23 @@ export default function App() {
   });
 
   const activeUserCodesCount = myRequests.filter((r) => isCodeActive(r)).length;
+  const activeCategoryLabel = STOCK_CATEGORIES.find((c) => c.id === productCategory)?.label || 'neck tags';
 
   return (
     <div className="min-h-screen bg-[#050403] text-stone-100 font-sans relative overflow-x-hidden selection:bg-orange-500 selection:text-stone-950">
-      {/* Background Ambient Warm Orange Glow */}
       <div className="fixed inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-orange-950/35 via-[#060504] to-black pointer-events-none z-0" />
       <div className="fixed top-1/4 left-1/4 -translate-x-1/2 -translate-y-1/2 w-[640px] h-[640px] bg-orange-500/12 rounded-full blur-[150px] pointer-events-none z-0" />
 
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".xlsx,.xls,.csv"
+        onChange={handleImportFile}
+        className="hidden"
+      />
+
       <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 py-6">
 
-        {/* แบนเนอร์แจ้งเตือนคำขอรหัสอนุมัติ สำหรับ Admin */}
         {isAdmin && pendingRequests.length > 0 && (
           <div className="mb-5 bg-[#1a120b] border-2 border-amber-400/70 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xl shadow-amber-950/30">
             <div className="flex items-start sm:items-center gap-3">
@@ -1880,7 +2295,6 @@ export default function App() {
           </div>
         )}
 
-        {/* แบนเนอร์เด้งอัตโนมัติฝั่ง User เมื่อแอดมินอนุมัติรหัสให้แล้ว */}
         {!isAdmin && liveIssuedBanner && isCodeActive(liveIssuedBanner) && (
           <div className="mb-5 bg-[#0c1a14] border-2 border-emerald-400/70 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xl">
             <div>
@@ -1932,8 +2346,8 @@ export default function App() {
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-mono font-bold tracking-wider text-orange-400 uppercase">
-                  SANOH ANGLO-THAI SHIPPING
+                <span className="px-2.5 py-0.5 text-xs font-mono font-extrabold bg-orange-500 text-stone-950 rounded-md">
+                  โกดัง: {selectedWarehouse}
                 </span>
                 <span className={`px-2.5 py-0.5 text-[11px] font-mono font-bold rounded-full flex items-center gap-1 border ${
                   isAdmin
@@ -1945,15 +2359,27 @@ export default function App() {
                 </span>
               </div>
               <h1 className="text-xl sm:text-2xl font-extrabold text-white mt-0.5">
-                บริษัท เสนาะ แองโกลไทย ชิปปิ้ง บริการ จำกัด
+                สต็อกสินค้าบริษัท {selectedWarehouse}
               </h1>
               <p className="text-xs text-stone-300">
-                ระบบบริหารจัดการสต็อกคอขวด (Neck Tag) และมูลค่าสุรานำเข้าต่างประเทศ
+                หมวดหมู่ที่กำลังเปิดดู: <span className="text-orange-300 font-bold">{activeCategoryLabel}</span> • บริษัท เสนาะ แองโกลไทย ชิปปิ้ง บริการ จำกัด
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedWarehouse(null);
+                setEnteringWarehouse(null);
+                setHoveredWarehouseId(null);
+              }}
+              className="bg-[#1c140d] hover:bg-[#271c12] text-orange-200 border-2 border-orange-400/60 font-bold px-3.5 py-2.5 rounded-xl text-sm transition flex items-center gap-1.5 cursor-pointer shadow-md"
+            >
+              <ArrowLeft size={16} className="text-orange-300" /> เปลี่ยนโกดัง
+            </button>
+
             {isAdmin ? (
               <>
                 <button
@@ -1996,10 +2422,21 @@ export default function App() {
 
             <button
               type="button"
+              disabled={importingFile}
+              onClick={() => fileInputRef.current?.click()}
+              className="bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold px-4 py-2.5 rounded-xl text-sm transition flex items-center gap-2 cursor-pointer border border-sky-400/60 shadow-md shadow-sky-950/40"
+              title="นำเข้าไฟล์ Excel (.xlsx, .xls) หรือ CSV (.csv)"
+            >
+              <Upload size={16} />
+              <span>{importingFile ? 'กำลังนำเข้า...' : 'นำเข้า Excel/CSV'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setIsModalOpen(true)}
               className="bg-orange-500 hover:bg-orange-400 text-stone-950 font-extrabold px-4 py-2.5 rounded-xl text-sm transition shadow-lg shadow-orange-500/30 flex items-center gap-2 cursor-pointer border border-orange-300"
             >
-              <Plus size={18} strokeWidth={2.5} /> เพิ่มรายการ Neck Tag
+              <Plus size={18} strokeWidth={2.5} /> เพิ่มรายการ
             </button>
 
             <button
@@ -2021,8 +2458,34 @@ export default function App() {
           </div>
         </header>
 
+        {/* แถบเลือกหมวดหมู่สินค้า: 1. สินค้า สุรา | 2. neck tags | 3. สติ๊กเกอร์ */}
+        <div className="mt-5 flex flex-wrap items-center gap-2.5 bg-[#120d09] p-2 rounded-2xl border border-orange-500/30">
+          {STOCK_CATEGORIES.map((cat) => {
+            const isSelected = productCategory === cat.id;
+            const CategoryIcon = cat.id === 'liquor' ? Wine : cat.id === 'stickers' ? Sticker : Tag;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => {
+                  setProductCategory(cat.id);
+                  setSearchTerm('');
+                }}
+                className={`px-4 py-2.5 rounded-xl text-sm font-extrabold transition flex items-center gap-2 cursor-pointer border ${
+                  isSelected
+                    ? 'bg-amber-400 text-stone-950 border-amber-200 shadow-md shadow-amber-500/25'
+                    : 'bg-[#0b0806] text-stone-300 border-stone-700/80 hover:border-orange-400/60 hover:text-white'
+                }`}
+              >
+                <CategoryIcon size={16} />
+                <span>{cat.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
         {/* แถบเมนูนำทาง */}
-        <div className="flex flex-wrap items-center justify-between gap-3 my-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 my-5">
           <div className="flex items-center gap-2.5 bg-[#0c0907] p-1.5 rounded-2xl border border-stone-800">
             <button
               type="button"
@@ -2044,7 +2507,7 @@ export default function App() {
                   : 'bg-[#16110d] text-stone-300 border-stone-700/80 hover:border-orange-500/50 hover:text-white'
               }`}
             >
-              <Package size={16} /> รายการ Neck Tag ทั้งหมด ({neckTags.length})
+              <Package size={16} /> รายการทั้งหมด ({activeItems.length})
             </button>
           </div>
 
@@ -2061,9 +2524,9 @@ export default function App() {
           <div className="bg-[#16110d] border border-orange-500/35 rounded-2xl p-5 shadow-xl">
             <div className="flex justify-between items-start">
               <div>
-                <p className="text-xs font-bold text-orange-300">จำนวนขวด / Cases รวม</p>
+                <p className="text-xs font-bold text-orange-300">จำนวนขวด / หน่วยย่อยรวม</p>
                 <h3 className="text-2xl font-extrabold text-white mt-2">
-                  {totalBottles.toLocaleString()} <span className="text-sm font-normal text-stone-300">ขวด</span>
+                  {totalBottles.toLocaleString()} <span className="text-sm font-normal text-stone-300">หน่วย</span>
                 </h3>
               </div>
               <div className="p-2.5 bg-orange-500/20 rounded-xl text-orange-300 border border-orange-400/40">
@@ -2079,7 +2542,7 @@ export default function App() {
           <div className="bg-[#16110d] border border-emerald-500/35 rounded-2xl p-5 shadow-xl">
             <div className="flex justify-between items-start">
               <div>
-                <p className="text-xs font-bold text-emerald-300">มูลค่าสินค้าในคลังรวม</p>
+                <p className="text-xs font-bold text-emerald-300">มูลค่าสินค้าในหมวดนี้</p>
                 <h3 className="text-2xl font-extrabold text-white mt-2">
                   ฿{totalStockValue.toLocaleString()}
                 </h3>
@@ -2089,7 +2552,7 @@ export default function App() {
               </div>
             </div>
             <div className="mt-4 pt-3 border-t border-stone-700/80 flex justify-between text-xs text-stone-300">
-              <span>คำนวณจากราคา × จำนวนขวด</span>
+              <span>โกดัง {selectedWarehouse}</span>
               <span className="text-emerald-300 font-bold">THB</span>
             </div>
           </div>
@@ -2097,10 +2560,10 @@ export default function App() {
           <div className="bg-[#16110d] border border-orange-500/35 rounded-2xl p-5 shadow-xl">
             <div className="flex justify-between items-start">
               <div>
-                <p className="text-xs font-bold text-stone-300">รายการทั้งหมด</p>
+                <p className="text-xs font-bold text-stone-300">รายการในหมวดนี้</p>
                 <div className="flex items-baseline gap-2 mt-2">
                   <h3 className="text-2xl font-extrabold text-white">
-                    {neckTags.length.toLocaleString()}
+                    {activeItems.length.toLocaleString()}
                   </h3>
                   <span className="text-sm text-stone-300">รายการ</span>
                 </div>
@@ -2110,7 +2573,7 @@ export default function App() {
               </div>
             </div>
             <div className="mt-4 pt-3 border-t border-stone-700/80 flex justify-between text-xs text-stone-300">
-              <span>ฐานข้อมูล Supabase</span>
+              <span>หมวด {activeCategoryLabel}</span>
               <span className="text-orange-300 font-bold">Active</span>
             </div>
           </div>
@@ -2120,7 +2583,7 @@ export default function App() {
           }`}>
             <div className="flex justify-between items-start">
               <div>
-                <p className="text-xs font-bold text-stone-300">เตือนสต็อกต่ำกว่า 5 ขวด</p>
+                <p className="text-xs font-bold text-stone-300">เตือนสต็อกต่ำกว่า 5 หน่วย</p>
                 <div className="flex items-baseline gap-2 mt-2">
                   <h3 className={`text-2xl font-extrabold ${lowStockItems.length > 0 ? 'text-rose-300' : 'text-white'}`}>
                     {lowStockItems.length}
@@ -2146,13 +2609,11 @@ export default function App() {
         {/* ส่วนเนื้อหาหลัก */}
         {activeTab === 'dashboard' ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-
-            {/* รายการสต็อกต่ำ */}
             <div className="lg:col-span-5 bg-[#16110d] border border-orange-500/35 rounded-2xl p-5 flex flex-col shadow-xl">
               <div className="flex items-center justify-between mb-4">
                 <div className="flex items-center gap-2">
                   <AlertTriangle size={18} className="text-orange-400" />
-                  <h2 className="font-bold text-white text-sm">รายการสต็อกน้อย (Low Stock)</h2>
+                  <h2 className="font-bold text-white text-sm">รายการสต็อกน้อย ({activeCategoryLabel})</h2>
                 </div>
                 <span className="px-2.5 py-0.5 text-xs font-mono font-bold bg-orange-500/20 text-orange-200 border border-orange-400/50 rounded-full">
                   {lowStockItems.length} Items
@@ -2171,7 +2632,7 @@ export default function App() {
                       <div>
                         <p className="text-sm font-bold text-white">{item["Product Name"]}</p>
                         <p className="text-xs text-stone-300 mt-1">
-                          รหัส: {item["Product Code"]} | คงเหลือ: <span className="text-rose-300 font-bold">{item["Total Qty_BO"]} ขวด</span> ({item["Total Qty"] || 0} Cases)
+                          รหัส: {item["Product Code"]} | คงเหลือ: <span className="text-rose-300 font-bold">{item["Total Qty_BO"]} หน่วย</span> ({item["Total Qty"] || 0} Cases)
                         </p>
                       </div>
                       <button
@@ -2187,12 +2648,11 @@ export default function App() {
               )}
             </div>
 
-            {/* รายการ Neck Tag ล่าสุด */}
             <div className="lg:col-span-7 bg-[#16110d] border border-orange-500/35 rounded-2xl p-5 shadow-xl">
               <div className="flex items-center justify-between mb-4">
                 <div className="flex items-center gap-2">
                   <Package size={18} className="text-orange-400" />
-                  <h2 className="font-bold text-white text-sm">รายการคอขวด (Neck Tag) ล่าสุด</h2>
+                  <h2 className="font-bold text-white text-sm">รายการล่าสุด • {activeCategoryLabel} ({selectedWarehouse})</h2>
                 </div>
                 <button
                   type="button"
@@ -2204,7 +2664,7 @@ export default function App() {
               </div>
 
               <div className="space-y-2.5">
-                {neckTags.slice(0, 6).map((item) => {
+                {activeItems.slice(0, 6).map((item) => {
                   const qtyBo = parseFloat(item["Total Qty_BO"]) || 0;
                   const unitPrice = parseFloat(item["Price"]) || 0;
                   return (
@@ -2216,23 +2676,26 @@ export default function App() {
                         </p>
                       </div>
                       <div className="text-right shrink-0">
-                        <p className="text-sm font-extrabold text-orange-300">{qtyBo.toLocaleString()} ขวด</p>
+                        <p className="text-sm font-extrabold text-orange-300">{qtyBo.toLocaleString()} หน่วย</p>
                         <p className="text-xs font-semibold text-emerald-300">฿{(qtyBo * unitPrice).toLocaleString()}</p>
                       </div>
                     </div>
                   );
                 })}
-                {neckTags.length === 0 && !loading && (
-                  <p className="py-8 text-center text-xs text-stone-300">ยังไม่มีข้อมูลในตาราง stock_neck_tags</p>
+                {activeItems.length === 0 && !loading && (
+                  <p className="py-8 text-center text-xs text-stone-300">
+                    ยังไม่มีข้อมูลในหมวด {activeCategoryLabel} ของโกดัง {selectedWarehouse} (กด "เพิ่มรายการ" หรือ "นำเข้า Excel/CSV" เพื่อเริ่มเพิ่มข้อมูลได้ทันที)
+                  </p>
                 )}
               </div>
             </div>
           </div>
         ) : (
-          /* ตารางรายการ Neck Tag ทั้งหมด */
           <div className="bg-[#16110d] border border-orange-500/35 rounded-2xl p-5 shadow-xl">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-              <h2 className="font-bold text-white text-sm">รายการสต็อกคอขวด (Neck Tag) ทั้งหมด</h2>
+              <h2 className="font-bold text-white text-sm">
+                รายการทั้งหมด • {activeCategoryLabel} (โกดัง {selectedWarehouse})
+              </h2>
               <div className="relative w-full sm:w-80">
                 <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-orange-400" />
                 <input
@@ -2253,8 +2716,8 @@ export default function App() {
                     <th className="py-3 px-2 font-bold">วันที่รับเข้า</th>
                     <th className="py-3 px-2 font-bold">ชื่อผลิตภัณฑ์ / รหัส</th>
                     <th className="py-3 px-2 text-right font-bold">Cases</th>
-                    <th className="py-3 px-2 text-center font-bold">จำนวนขวด</th>
-                    <th className="py-3 px-2 text-right font-bold">ราคา/ขวด</th>
+                    <th className="py-3 px-2 text-center font-bold">จำนวนขวด/หน่วย</th>
+                    <th className="py-3 px-2 text-right font-bold">ราคา/หน่วย</th>
                     <th className="py-3 px-2 text-right font-bold">มูลค่ารวม</th>
                     <th className="py-3 px-3 rounded-r-xl text-center font-bold">จัดการ</th>
                   </tr>
@@ -2362,7 +2825,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Modal สำหรับ User: ส่งคำขอรหัสอนุมัติ (1 รายการ หรือ ใช้ได้หลายรายการ + ยืนยันตัวตน) */}
+        {/* Modal สำหรับ User: ส่งคำขอรหัสอนุมัติ */}
         {requestModalItem && (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="w-full max-w-md bg-[#16110d] border border-orange-500/40 rounded-3xl p-6 shadow-2xl">
@@ -2532,7 +2995,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Modal: แจ้งเตือนคำขอรหัสอนุมัติ เลือกวันหมดอายุก่อนอนุมัติ หยุดรหัส และประวัติการแก้ไข (สำหรับ Admin) */}
+        {/* Modal สำหรับ Admin */}
         {isApprovalModalOpen && isAdmin && (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="w-full max-w-2xl bg-[#16110d] border border-orange-500/40 rounded-3xl p-6 shadow-2xl">
@@ -2685,7 +3148,7 @@ export default function App() {
 
               <form onSubmit={handleDirectQtySubmit} className="space-y-3 text-xs">
                 <div>
-                  <label className="block text-stone-200 font-semibold mb-1">จำนวนขวดทั้งหมด (Total Qty_BO)</label>
+                  <label className="block text-stone-200 font-semibold mb-1">จำนวนขวด/หน่วยทั้งหมด (Total Qty_BO)</label>
                   <input
                     type="number"
                     min="0"
@@ -2806,12 +3269,14 @@ export default function App() {
           </div>
         )}
 
-        {/* Modal: เพิ่มรายการ Neck Tag ใหม่ */}
+        {/* Modal: เพิ่มรายการใหม่ */}
         {isModalOpen && (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="w-full max-w-lg bg-[#16110d] border border-orange-500/40 rounded-3xl p-6 shadow-2xl">
               <div className="flex items-center justify-between mb-4">
-                <h3 className="font-bold text-white text-base">เพิ่มรายการ Neck Tag</h3>
+                <h3 className="font-bold text-white text-base">
+                  เพิ่มรายการ • {activeCategoryLabel} ({selectedWarehouse})
+                </h3>
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
@@ -2864,7 +3329,7 @@ export default function App() {
                     />
                   </div>
                   <div>
-                    <label className="block text-stone-200 font-semibold mb-1">จำนวนขวด (Total Qty_BO)</label>
+                    <label className="block text-stone-200 font-semibold mb-1">จำนวนขวด/หน่วย (Total Qty_BO)</label>
                     <input
                       type="number"
                       step="any"
@@ -2874,7 +3339,7 @@ export default function App() {
                     />
                   </div>
                   <div>
-                    <label className="block text-stone-200 font-semibold mb-1">ราคาต่อขวด (บาท)</label>
+                    <label className="block text-stone-200 font-semibold mb-1">ราคาต่อหน่วย (บาท)</label>
                     <input
                       type="number"
                       step="any"
@@ -2994,7 +3459,7 @@ export default function App() {
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-stone-200 font-semibold mb-1">จำนวนขวด (Total Qty_BO)</label>
+                    <label className="block text-stone-200 font-semibold mb-1">จำนวนขวด/หน่วย (Total Qty_BO)</label>
                     <input
                       type="number"
                       step="any"
@@ -3004,7 +3469,7 @@ export default function App() {
                     />
                   </div>
                   <div>
-                    <label className="block text-stone-200 font-semibold mb-1">ราคาต่อขวด (บาท)</label>
+                    <label className="block text-stone-200 font-semibold mb-1">ราคาต่อหน่วย (บาท)</label>
                     <input
                       type="number"
                       step="any"
